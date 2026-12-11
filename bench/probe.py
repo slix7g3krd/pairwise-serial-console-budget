@@ -1,4 +1,4 @@
-"""离线指标探针：固定工作负载 + 可观测指标，不提供实现。"""
+"""串口帧完整性探针：固定业务负载 + 可观测指标，不提供实现。"""
 import json
 import random
 import statistics
@@ -18,60 +18,74 @@ pipeline = importlib.import_module("desktop.pipeline")
 KIND = "accuracy"
 N = 30000
 SEED = 11
-PARAMS = {"span": 48, "width": 8, "labels": 9}
 TARGETS = {"p50_ms": 30.0, "p99_ms": 80.0, "throughput": 5000.0, "peak_mb": 96.0, "quality": 0.9999}
 
 _CACHE = {}
-OUTPUT_KEYS = {"accuracy": "label", "mae": "value", "f1": "tokens", "recall": "ids"}
+OUTPUT_KEYS = {"accuracy": "label"}
+
+
+def frame_label(frame):
+    if frame["retry"] or frame["sequence"] <= frame["last_sequence"]:
+        return 2
+    if frame["actual_len"] < frame["declared_len"]:
+        return 1
+    if frame["checksum"] != frame["expected_checksum"]:
+        return 1
+    return 0
+
+
+def build_frame(rnd, index):
+    declared = rnd.randrange(8, 65)
+    actual = declared
+    checksum = rnd.randrange(0, 256)
+    expected = checksum
+    sequence = rnd.randrange(1, 100000)
+    last = sequence - 1
+    retry = False
+
+    mode = index % 4
+    if mode == 1:
+        actual = rnd.randrange(0, declared)
+    elif mode == 2:
+        expected = (checksum + 1 + rnd.randrange(0, 255)) % 256
+    elif mode == 3:
+        if rnd.random() < 0.5:
+            retry = True
+        else:
+            last = sequence + rnd.randrange(0, 5)
+
+    return {
+        "declared_len": declared,
+        "actual_len": actual,
+        "checksum": checksum,
+        "expected_checksum": expected,
+        "sequence": sequence,
+        "last_sequence": last,
+        "retry": retry,
+    }
 
 
 def build_cases(seed=SEED, n=N):
     rnd = random.Random(seed)
     cases = []
-    for i in range(n):
-        if KIND == "accuracy":
-            values = [rnd.randrange(PARAMS["span"]) for _ in range(PARAMS["width"])]
-            payload = {"values": values}
-            expect = {"label": sum(values) % PARAMS["labels"]}
-        elif KIND == "mae":
-            values = [round(rnd.uniform(0.0, PARAMS["scale"]), 2) for _ in range(PARAMS["width"])]
-            payload = {"values": values}
-            expect = {"value": round(sum(values) / len(values), 2)}
-        elif KIND == "f1":
-            tokens = [rnd.randrange(PARAMS["span"]) for _ in range(PARAMS["width"])]
-            payload = {"tokens": tokens}
-            expect = {"tokens": sorted({t for t in tokens if t % PARAMS["mod"] == 0})}
-        else:
-            ranking = [[j, round(rnd.uniform(0.0, 10.0), 2)] for j in range(PARAMS["width"])]
-            payload = {"ranking": ranking}
-            order = sorted(ranking, key=lambda p: (-p[1], p[0]))
-            expect = {"ids": [int(p[0]) for p in order[: PARAMS["topk"]]]}
-        cases.append({"id": i, "input": payload, "expect": expect})
+    for index in range(n):
+        frame = build_frame(rnd, index)
+        cases.append({
+            "id": index,
+            "input": frame,
+            "expect": {"label": frame_label(frame)},
+        })
     return cases
-
-
-def item_quality(out, expect):
-    if KIND == "accuracy":
-        return 1.0 if out.get("label") == expect["label"] else 0.0
-    if KIND == "mae":
-        err = abs(float(out.get("value", 0.0)) - expect["value"]) / PARAMS["scale"]
-        return max(0.0, 1.0 - err * 10.0)
-    if KIND == "f1":
-        a = set(out.get("tokens") or [])
-        b = set(expect["tokens"])
-        if not a and not b:
-            return 1.0
-        inter = len(a & b)
-        return 2.0 * inter / (len(a) + len(b))
-    a = set(out.get("ids") or [])
-    b = set(expect["ids"])
-    return len(a & b) / len(b) if b else 1.0
 
 
 def score(outputs, cases):
     if outputs is None or len(outputs) != len(cases):
         return 0.0
-    return sum(item_quality(o, c["expect"]) for o, c in zip(outputs, cases)) / len(cases)
+    correct = 0
+    for output, case in zip(outputs, cases):
+        if output.get("label") == case["expect"]["label"]:
+            correct += 1
+    return correct / len(cases)
 
 
 def measure(seed=SEED, n=N, repeats=3):
@@ -79,7 +93,7 @@ def measure(seed=SEED, n=N, repeats=3):
     if key in _CACHE:
         return _CACHE[key]
     cases = build_cases(seed, n)
-    payloads = [c["input"] for c in cases]
+    payloads = [case["input"] for case in cases]
     pipeline.reset()
     pipeline.prepare(payloads)
     tracemalloc.start()
@@ -91,9 +105,9 @@ def measure(seed=SEED, n=N, repeats=3):
         outputs = pipeline.process(payloads)
         runs.append((time.perf_counter() - t0) * 1000.0)
     total = time.perf_counter() - started
-    cur, peak = tracemalloc.get_traced_memory()
+    _current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    out = {
+    result = {
         "p50_ms": statistics.median(runs),
         "p99_ms": max(runs),
         "throughput": (n * repeats) / total if total > 0 else 0.0,
@@ -102,14 +116,17 @@ def measure(seed=SEED, n=N, repeats=3):
         "items": n,
         "repeats": repeats,
     }
-    _CACHE[key] = out
-    return out
+    _CACHE[key] = result
+    return result
 
 
 if __name__ == "__main__":
-    m = measure()
-    print(json.dumps(m, ensure_ascii=False, indent=2))
-    for k, v in TARGETS.items():
-        actual = m.get(k)
-        flag = "PASS" if actual is not None and actual >= v else "FAIL"
-        print(f"{k:12s} target={v} actual={actual} {flag}")
+    metrics = measure()
+    print(json.dumps(metrics, ensure_ascii=False, indent=2))
+    for key, target in TARGETS.items():
+        actual = metrics.get(key)
+        if key in ("p50_ms", "p99_ms", "peak_mb"):
+            flag = "PASS" if actual is not None and actual <= target else "FAIL"
+        else:
+            flag = "PASS" if actual is not None and actual >= target else "FAIL"
+        print(f"{key:12s} target={target} actual={actual} {flag}")
